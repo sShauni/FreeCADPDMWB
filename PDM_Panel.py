@@ -591,6 +591,21 @@ class PDMPanel(QWidget):
         asm_row.addWidget(self.btn_new_assembly)
 
         grp_detail_layout.addLayout(asm_row)
+
+        # Terceira linha: exportação Sheet Metal
+        dxf_row = QHBoxLayout()
+
+        self.btn_export_dxf = QPushButton("📐  Exportar Montagem para DXF")
+        self.btn_export_dxf.setObjectName("btn_save")
+        self.btn_export_dxf.setMinimumHeight(36)
+        self.btn_export_dxf.setToolTip(
+            "Varre a montagem ativa recursivamente, desdobra componentes Sheet Metal "
+            "e exporta cada um como DXF na pasta PDM/DXF/"
+        )
+        self.btn_export_dxf.clicked.connect(self._export_assembly_dxf)
+        dxf_row.addWidget(self.btn_export_dxf)
+
+        grp_detail_layout.addLayout(dxf_row)
         layout.addWidget(self.grp_detail)
 
         self.lbl_stats = QLabel("Total de registros: 0")
@@ -1285,6 +1300,296 @@ class PDMPanel(QWidget):
             self._pending_asm_temp_path = None
             FreeCAD.Console.PrintMessage(f"PDM: Montagem tempor\u00e1ria mantida em '{temp_path}'.\n")
 
+
+
+    # ── DXF / Sheet Metal ─────────────────────────────────────────────
+
+
+    # ── DXF / Sheet Metal ────────────────────────────────────────────
+
+    def _get_dxf_folder(self):
+        folder = os.path.join(_db.db_path, "DXF")
+        os.makedirs(folder, exist_ok=True)
+        return folder
+
+    def _is_sheet_metal(self, obj):
+        """
+        Detecta Sheet Metal da bancada shaise/FreeCAD_SheetMetal.
+
+        Na versao instalada via AstoCAD/FreeCAD, os features SM sao registrados
+        como PartDesign::FeaturePython com proxy Python interno.
+        O identificador confiavel e exclusivo e:
+          - TypeId == "PartDesign::FeaturePython"
+          - Label == "BaseShape"   (nome fixo criado pela bancada)
+
+        Tambem tenta o prefixo SheetMetal:: para versoes que o exponham diretamente.
+        """
+        def check_children(parent_obj):
+            children = []
+            if hasattr(parent_obj, "Group"):
+                children = list(parent_obj.Group)
+            elif hasattr(parent_obj, "OutList"):
+                children = list(parent_obj.OutList)
+            for child in children:
+                # Prefixo direto (algumas versoes/builds)
+                if child.TypeId.startswith("SheetMetal::"):
+                    return True
+                # FeaturePython com Label "BaseShape" — exclusivo do SM shaise
+                if (child.TypeId == "PartDesign::FeaturePython"
+                        and child.Label == "BaseShape"):
+                    return True
+            return False
+
+        # Objeto direto
+        if obj.TypeId.startswith("SheetMetal::"):
+            return True
+        if (obj.TypeId == "PartDesign::FeaturePython"
+                and obj.Label == "BaseShape"):
+            return True
+
+        # Filhos diretos
+        if check_children(obj):
+            return True
+
+        return False
+
+    def _get_base_shape_obj(self, body):
+        """
+        Retorna o objeto BaseShape dentro de um Body Sheet Metal, ou None.
+        Usado para selecionar o objeto correto para o Unfold.
+        """
+        children = []
+        if hasattr(body, "Group"):
+            children = list(body.Group)
+        elif hasattr(body, "OutList"):
+            children = list(body.OutList)
+        for child in children:
+            if child.TypeId.startswith("SheetMetal::"):
+                return child
+            if (child.TypeId == "PartDesign::FeaturePython"
+                    and child.Label == "BaseShape"):
+                return child
+        return None
+
+    def _collect_sheet_metal_objects(self, doc):
+        """
+        Retorna lista de (label, body_obj) para cada Body Sheet Metal no documento.
+        Busca apenas em PartDesign::Body — que e onde o Shape planificavel esta.
+        Evita duplicatas: objetos de nivel raiz que ja sao filhos de um Body
+        aparecem duas vezes no doc.Objects; usamos o Body como referencia unica.
+        """
+        results = []
+        seen = set()
+        for obj in doc.Objects:
+            if obj.TypeId == "PartDesign::Body":
+                if obj.Name not in seen and self._is_sheet_metal(obj):
+                    seen.add(obj.Name)
+                    results.append((obj.Label, obj))
+        return results
+
+    def _collect_links_recursive(self, doc, visited=None):
+        if visited is None:
+            visited = set()
+        results = []
+        for obj in doc.Objects:
+            if obj.TypeId in ("App::Link", "App::LinkGroup"):
+                try:
+                    linked = obj.LinkedObject
+                    if linked is None:
+                        continue
+                    src_doc = linked.Document
+                    fp = src_doc.FileName
+                    if fp and fp not in visited:
+                        visited.add(fp)
+                        results.append((obj.Label, fp))
+                        results += self._collect_links_recursive(src_doc, visited)
+                except Exception as e:
+                    FreeCAD.Console.PrintWarning("PDM DXF: Erro link: " + str(e) + "\n")
+            elif obj.TypeId == "Assembly::AssemblyObject":
+                try:
+                    for child in (obj.Group if hasattr(obj, "Group") else []):
+                        if child.TypeId in ("App::Link", "App::LinkGroup"):
+                            linked = child.LinkedObject
+                            if linked is None:
+                                continue
+                            src_doc = linked.Document
+                            fp = src_doc.FileName
+                            if fp and fp not in visited:
+                                visited.add(fp)
+                                results.append((child.Label, fp))
+                                results += self._collect_links_recursive(src_doc, visited)
+                except Exception as e:
+                    FreeCAD.Console.PrintWarning("PDM DXF: Erro Assembly: " + str(e) + "\n")
+        return results
+
+    def _unfold_and_export_dxf(self, sm_obj, doc, label, dxf_path):
+        """
+        Desdobra um Body Sheet Metal e exporta como DXF.
+        sm_obj e sempre um PartDesign::Body com BaseShape dentro.
+
+        Metodo 1: API direta do SheetMetalUnfoldCmd (sem GUI)
+        Metodo 2: SheetMetal_Unfold via comando (cria objeto Unfold no doc)
+        Metodo 3: Faces planas do Shape como fallback
+        """
+        # Garante que o doc esta ativo na GUI
+        try:
+            FreeCADGui.ActiveDocument = FreeCADGui.getDocument(doc.Name)
+        except Exception:
+            pass
+
+        # ── Metodo 1: API interna do SheetMetalUnfoldCmd ──
+        try:
+            import SheetMetalUnfoldCmd as smuf
+            # Seleciona o Body na interface
+            FreeCADGui.Selection.clearSelection()
+            FreeCADGui.Selection.addSelection(doc.Name, sm_obj.Name)
+            doc.recompute()
+            # Conta objetos antes
+            objs_before = set(o.Name for o in doc.Objects)
+            FreeCADGui.runCommand("SheetMetal_Unfold", 0)
+            doc.recompute()
+            # Encontra objetos Unfold criados
+            unfold_objs = [o for o in doc.Objects
+                           if o.Name not in objs_before
+                           and hasattr(o, "Shape")
+                           and o.Shape is not None
+                           and "nfold" in o.Label.lower()]
+            if not unfold_objs:
+                # Fallback: qualquer novo objeto com Shape
+                unfold_objs = [o for o in doc.Objects
+                               if o.Name not in objs_before
+                               and hasattr(o, "Shape")
+                               and o.Shape is not None]
+            if unfold_objs:
+                import importDXF
+                # Exporta o maior (mais provavel ser a planificacao)
+                unfold_obj = max(unfold_objs,
+                                 key=lambda o: o.Shape.BoundBox.DiagonalLength)
+                importDXF.export([unfold_obj], dxf_path)
+                # Remove objetos temporarios criados pelo Unfold
+                for o in unfold_objs:
+                    try:
+                        doc.removeObject(o.Name)
+                    except Exception:
+                        pass
+                doc.recompute()
+                FreeCAD.Console.PrintMessage("PDM DXF: Unfold OK: " + dxf_path + "\n")
+                return True, "SheetMetal Unfold"
+        except Exception as e1:
+            FreeCAD.Console.PrintWarning("PDM DXF: Unfold falhou: " + str(e1) + "\n")
+
+        # ── Metodo 2: Faces planas do Shape do Body ──
+        try:
+            if hasattr(sm_obj, "Shape") and sm_obj.Shape is not None:
+                import Part, importDXF
+                shape = sm_obj.Shape
+                # Pega as duas maiores faces paralelas ao plano XY
+                # (topo e fundo da chapa planificada)
+                flat_faces = sorted(
+                    [f for f in shape.Faces
+                     if abs(abs(f.normalAt(0, 0).z) - 1.0) < 0.1],
+                    key=lambda f: f.Area, reverse=True
+                )
+                export_faces = flat_faces[:1] if flat_faces else                     sorted(shape.Faces, key=lambda f: f.Area, reverse=True)[:1]
+                if export_faces:
+                    safe = "".join(c for c in label if c.isalnum() or c in "-_")
+                    tmp = doc.addObject("Part::Feature", "_PDM_TMP_" + safe)
+                    tmp.Shape = Part.makeCompound(export_faces)
+                    doc.recompute()
+                    importDXF.export([tmp], dxf_path)
+                    doc.removeObject(tmp.Name)
+                    doc.recompute()
+                    FreeCAD.Console.PrintMessage("PDM DXF: faces planas OK: " + dxf_path + "\n")
+                    return True, "Faces planas (aprox.)"
+        except Exception as e2:
+            FreeCAD.Console.PrintWarning("PDM DXF: faces falhou: " + str(e2) + "\n")
+
+        # ── Metodo 3: Shape completo ──
+        try:
+            if hasattr(sm_obj, "Shape") and sm_obj.Shape is not None:
+                import importDXF
+                importDXF.export([sm_obj], dxf_path)
+                FreeCAD.Console.PrintMessage("PDM DXF: shape completo OK: " + dxf_path + "\n")
+                return True, "Shape 3D completo (nao planificado)"
+        except Exception as e3:
+            FreeCAD.Console.PrintWarning("PDM DXF: shape completo falhou: " + str(e3) + "\n")
+
+        return False, "Todos os metodos falharam"
+
+    def _export_assembly_dxf(self):
+        if not _db.is_configured():
+            QMessageBox.warning(self, "PDM — Atenção", "Configure o banco de dados primeiro.")
+            return
+
+        try:
+            asm_doc = FreeCAD.ActiveDocument
+        except Exception:
+            asm_doc = None
+
+        if not asm_doc:
+            QMessageBox.warning(self, "PDM — Atenção",
+                "Nenhum documento aberto. Abra uma montagem primeiro.")
+            return
+
+        dxf_folder = self._get_dxf_folder()
+        all_links = self._collect_links_recursive(asm_doc)
+        if asm_doc.FileName:
+            all_links = [(asm_doc.Name, asm_doc.FileName)] + all_links
+
+        if not all_links:
+            QMessageBox.information(self, "PDM — DXF",
+                "Nenhum componente vinculado encontrado na montagem.")
+            return
+
+        exported, skipped, failed = [], [], []
+
+        for label, file_path in all_links:
+            FreeCAD.Console.PrintMessage("PDM DXF: Analisando '" + label + "'...\n")
+            try:
+                src_doc = None
+                for d in FreeCAD.listDocuments().values():
+                    if d.FileName == file_path:
+                        src_doc = d
+                        break
+                if src_doc is None:
+                    src_doc = FreeCAD.openDocument(file_path, hidden=True)
+            except Exception as e:
+                failed.append((label, "Erro ao abrir: " + str(e)))
+                continue
+
+            sm_objs = self._collect_sheet_metal_objects(src_doc)
+            if not sm_objs:
+                skipped.append((label, "Sem Sheet Metal"))
+                continue
+
+            for sm_label, sm_obj in sm_objs:
+                safe_name = "".join(c for c in sm_label if c.isalnum() or c in "-_.")
+                dxf_path = os.path.join(dxf_folder, safe_name + ".dxf")
+                ok, method = self._unfold_and_export_dxf(sm_obj, src_doc, safe_name, dxf_path)
+                if ok:
+                    exported.append((sm_label, dxf_path, method))
+                else:
+                    failed.append((sm_label, method))
+
+        # Relatorio
+        lines = ["Exportacao DXF  |  pasta: " + dxf_folder, ""]
+        if exported:
+            lines.append("EXPORTADOS (" + str(len(exported)) + "):")
+            for lbl, path, method in exported:
+                lines.append("  [OK] " + lbl + "  [" + method + "]")
+                lines.append("       " + os.path.basename(path))
+        if skipped:
+            lines.append("")
+            lines.append("IGNORADOS - sem Sheet Metal (" + str(len(skipped)) + "):")
+            for lbl, reason in skipped:
+                lines.append("  [-] " + lbl + ": " + reason)
+        if failed:
+            lines.append("")
+            lines.append("FALHAS (" + str(len(failed)) + "):")
+            for lbl, err in failed:
+                lines.append("  [X] " + lbl + ": " + err)
+
+        QMessageBox.information(self, "PDM — Exportação DXF", "\n".join(lines))
 
     def _populate_table(self, records):
         dark = is_dark_theme()
