@@ -87,3 +87,5 @@ manufacturing_type, created_by, created_date, modified_date, revision, status, f
 - FreeCAD 0.19 ou superior
 - Python 3.6+
 - PySide2 (incluído no FreeCAD)
+
+## teste
