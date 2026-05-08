@@ -49,8 +49,15 @@ _panel_instance = None
 
 
 def is_dark_theme():
-    """Detecta se o tema atual e escuro pela luminancia da cor de fundo."""
+    """Retorna o tema salvo pelo usuario (padrao: tenta detectar automaticamente)."""
     try:
+        pref = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/PDMWorkbench")
+        saved = pref.GetString("theme", "auto")
+        if saved == "dark":
+            return True
+        if saved == "light":
+            return False
+        # "auto": tenta detectar pela luminancia
         app = QApplication.instance()
         if app:
             bg = app.palette().color(QPalette.Window)
@@ -59,6 +66,15 @@ def is_dark_theme():
     except Exception:
         pass
     return False
+
+
+def set_theme(dark):
+    """Salva a preferencia de tema."""
+    try:
+        pref = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/PDMWorkbench")
+        pref.SetString("theme", "dark" if dark else "light")
+    except Exception:
+        pass
 
 
 def build_stylesheet(dark):
@@ -337,10 +353,23 @@ class PDMPanel(QWidget):
         main_layout.setSpacing(8)
         main_layout.setContentsMargins(10, 10, 10, 10)
 
+        header_row = QHBoxLayout()
         header = QLabel("PDM \u2014 Gerenciador de N\u00fameros de Parte")
         header.setObjectName("label_header")
         header.setAlignment(Qt.AlignCenter)
-        main_layout.addWidget(header)
+        header_row.addWidget(header, 1)
+        self.btn_theme = QPushButton("\U0001f319")
+        self.btn_theme.setFixedSize(32, 32)
+        self.btn_theme.setToolTip("Alternar tema claro/escuro")
+        self.btn_theme.setStyleSheet(
+            "QPushButton { border-radius: 16px; border: 1px solid #888;"
+            " font-size: 16px; padding: 0; background: transparent; }"
+            "QPushButton:hover { background: rgba(128,128,128,0.2); }"
+        )
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        self._update_theme_btn()
+        header_row.addWidget(self.btn_theme)
+        main_layout.addLayout(header_row)
 
         self.lbl_db_status = QLabel("\u26a0 Banco de dados n\u00e3o configurado")
         self.lbl_db_status.setAlignment(Qt.AlignCenter)
@@ -616,6 +645,24 @@ class PDMPanel(QWidget):
         self._current_records = []
 
     # ---------------------------------------------------------------
+
+    def _update_theme_btn(self):
+        """Atualiza o icone do botao de tema conforme o estado atual."""
+        dark = is_dark_theme()
+        self.btn_theme.setText("\U00002600" if dark else "\U0001f319")
+        self.btn_theme.setToolTip(
+            "Mudar para tema claro" if dark else "Mudar para tema escuro"
+        )
+
+    def _toggle_theme(self):
+        """Alterna entre tema claro e escuro, salva e reaplica."""
+        dark = is_dark_theme()
+        set_theme(not dark)
+        self.setStyleSheet(build_stylesheet(not dark))
+        self._update_theme_btn()
+        # Reaplica cores da tabela se ela ja tiver dados
+        if hasattr(self, "_current_records") and self._current_records:
+            self._populate_table(self._current_records)
 
     def _restore_settings(self):
         """Restaura configurações salvas (pasta do BD, projeto padrão)."""
